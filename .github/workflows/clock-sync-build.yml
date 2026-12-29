@@ -1,0 +1,102 @@
+name: Clock Sync Build
+
+# Fork-safe CI for the clock-sync integration branch (wave 5). Uses NO
+# secrets: no fastlane, no signing, no environment gates. Two lanes:
+#   test          - unit tests + typecheck of packages/clock-sync
+#                   (self-contained: the package has its own lockfile).
+#   android-debug - debug APK of apps/mobile. Debug builds need no signing
+#                   secret. clock-sync is NOT yet wired into the app (that
+#                   is wave 6), so this lane only guards against breaking
+#                   the mobile build on this branch.
+# Existing workflows are untouched.
+
+on:
+  push:
+    branches: [clock-sync]
+  workflow_dispatch:
+
+concurrency:
+  group: clock-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests + typecheck (packages/clock-sync)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: packages/clock-sync/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps --no-audit --no-fund --progress=false --ignore-scripts
+        working-directory: packages/clock-sync
+
+      - name: Unit tests
+        run: npm test
+        working-directory: packages/clock-sync
+
+      - name: Typecheck
+        run: npm run typecheck
+        working-directory: packages/clock-sync
+
+  android-debug:
+    name: Android debug APK (apps/mobile)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-node-with-cache
+
+      - name: Use specific Java version for the builds
+        uses: joschi/setup-jdk@v2
+        with:
+          java-version: "17"
+          architecture: "x64"
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Install node modules
+        run: |
+          npm ci --ignore-scripts --prefer-offline --no-audit
+          npm run bootstrap -- --scope=mobile
+
+      - name: Make Gradlew Executable
+        run: chmod +x ./gradlew
+        working-directory: apps/mobile/android
+
+      - name: Pull Git LFS files
+        run: git lfs pull
+
+      - name: Build debug APK (arm64-v8a, unsigned debug keystore only)
+        run: ./gradlew :app:assembleDebug -PreactNativeArchitectures=arm64-v8a
+        working-directory: apps/mobile/android
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: clock-sync-android-debug-apk
+          path: apps/mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
