@@ -25,6 +25,7 @@ import "react-native-get-random-values";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { enableFreeze } from "react-native-screens";
 import { BackgroundSync } from "./app/services/background-sync";
+import { installClockSyncWebCrypto } from "./app/services/clock-sync/crypto-bridge";
 import Notifications from "./app/services/notifications";
 import appJson from "./app.json";
 
@@ -45,6 +46,10 @@ const IS_SHARE_EXTENSION = (() => {
 })();
 
 if (!IS_SHARE_EXTENSION) {
+  // Installs crypto.subtle (react-native-quick-crypto) on top of the
+  // existing getRandomValues polyfill for @notesnook/clock-sync. App-only:
+  // the share extension never syncs and does not link the native module.
+  installClockSyncWebCrypto();
   // Must stay at module scope: headless launches never render a component, and
   // notifee requires its background handler registered before the event fires.
   BackgroundSync.registerHeadlessTask();

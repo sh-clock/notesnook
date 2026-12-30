@@ -1783,6 +1783,13 @@ export function getSettingsGroups(): SettingSection[] {
               name: strings.debugLogs(),
               description: strings.debugLogsDesc(),
               component: "debug-logs"
+            },
+            {
+              id: "clock-sync",
+              type: "screen",
+              name: "Clock sync",
+              description: "Clock protocol v5.1 read-only sync (debug)",
+              component: "clock-sync"
             }
           ]
         }

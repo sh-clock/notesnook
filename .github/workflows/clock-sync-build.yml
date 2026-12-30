@@ -1,13 +1,17 @@
 name: Clock Sync Build
 
-# Fork-safe CI for the clock-sync integration branch (wave 5). Uses NO
+# Fork-safe CI for the clock-sync integration branch (wave 6). Uses NO
 # secrets: no fastlane, no signing, no environment gates. Two lanes:
 #   test          - unit tests + typecheck of packages/clock-sync
 #                   (self-contained: the package has its own lockfile).
 #   android-debug - debug APK of apps/mobile. Debug builds need no signing
-#                   secret. clock-sync is NOT yet wired into the app (that
-#                   is wave 6), so this lane only guards against breaking
-#                   the mobile build on this branch.
+#                   secret. Since wave 6 the app depends on
+#                   react-native-quick-crypto (+ nitro modules, quick-base64)
+#                   for the clock-sync WebCrypto bridge, so this lane now
+#                   compiles those native modules via autolinking.
+#                   NOTE: assembleDebug does NOT run metro bundling (the
+#                   debug APK ships without a JS bundle), so JS-side metro
+#                   resolution is not exercised here.
 # Existing workflows are untouched.
 
 on:

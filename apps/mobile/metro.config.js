@@ -50,6 +50,11 @@ mergedConfig.resolver = {
       return context.resolveRequest(context, result, platform);
     }
 
+    if (moduleName === "@notesnook/clock-sync") {
+      const result = require.resolve(moduleName); // gets CommonJS version
+      return context.resolveRequest(context, result, platform);
+    }
+
     if (moduleName === "@notesnook/common") {
       const result = require.resolve(moduleName); // gets CommonJS version
       return context.resolveRequest(context, result, platform);

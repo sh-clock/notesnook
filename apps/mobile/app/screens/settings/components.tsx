@@ -24,6 +24,7 @@ import { ChangePassword } from "../../components/auth/change-password";
 import { DefaultAppStyles } from "../../utils/styles";
 import { AttachmentGroupProgress } from "./attachment-group-progress";
 import { ChangeEmail } from "./change-email";
+import { ClockSyncDebug } from "./clock-sync";
 import DebugLogs from "./debug";
 import { ConfigureToolbar } from "./editor/configure-toolbar";
 import { Licenses } from "./licenses";
@@ -61,6 +62,7 @@ export const components: { [name: string]: ReactElement } = {
   autobackups: <BackupReminderPicker />,
   configuretoolbar: <ConfigureToolbar />,
   "debug-logs": <DebugLogs />,
+  "clock-sync": <ClockSyncDebug />,
   "sound-picker": <SoundPicker />,
   licenses: <Licenses />,
   "trash-interval-selector": <TrashIntervalPicker />,
