@@ -37,6 +37,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * client lib/sync.js exactly): writeRow (PUT with ver = cached+1, silent
  * rebase onto the live row or the deleted maxver floor, stale_epoch
  * refetch + one retry, 429 Retry-After pacing bounded to 5 pauses / 30s),
+ * refetchKeysAfterEpochMove (the correct refetchKeys hook for stale_epoch:
+ * GET /config, re-unwrap AES1 from the refreshed wrap with the existing
+ * KEK, adopt the new ep — never a re-unlock from the stale invite),
  * deleteRow (ver-conditioned DELETE with bounded re-delete), pushNotes
  * (working-set-aware saves with §13 roll-off: a 65th note evicts the
  * OLDEST by edited_at via a ver-conditioned DELETE) and deleteNote.
@@ -45,13 +48,16 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
 import {
+  base64ToBytes,
   bytesToHex,
   ClockSyncError,
   type ClockKeys,
   decryptRow,
   type DecryptedRow,
+  deriveSubkeys,
   encryptRow,
-  randomBytes
+  randomBytes,
+  unwrapAes1
 } from "./crypto.js";
 import {
   ClockClient,
@@ -169,6 +175,13 @@ export interface PullNotesResult {
   droppedByCap: number;
   /** note: rows in the manifest (before cap/decrypt outcomes). */
   manifestCount: number;
+  /**
+   * Malformed manifest entries skipped by the client (§9a R4 typed
+   * validation). Not session-fatal: the remaining rows still sync —
+   * surfaced like the webui's "(+N bad)" / trudido's
+   * TodoSyncReport.badManifestEntries.
+   */
+  badManifestEntries: number;
   configEp: number;
   keysEp: number;
   /** config.ep != keys.ep: a §15 Type B rekey happened; undecryptable rows
@@ -191,7 +204,7 @@ export async function pullNotes(
 ): Promise<PullNotesResult> {
   const config = await client.getConfig(options.signal);
   const manifest = await client.getRowsManifest(options.signal);
-  const noteEntries = manifest.filter((entry) => isNoteId(entry.id));
+  const noteEntries = manifest.rows.filter((entry) => isNoteId(entry.id));
   const cachedVers =
     options.cachedVers === undefined
       ? new Map<string, number>()
@@ -224,6 +237,7 @@ export async function pullNotes(
     skipped: pull.skipped,
     droppedByCap,
     manifestCount: noteEntries.length,
+    badManifestEntries: manifest.badManifestEntries,
     configEp: config.ep,
     keysEp: keys.ep,
     epochMoved: config.ep !== keys.ep
@@ -405,6 +419,54 @@ export async function writeRow(
     basePayload = validateNotePayload(adopted.payload);
     continue;
   }
+}
+
+export interface RefetchKeysAfterEpochMoveOptions {
+  signal?: AbortSignal;
+}
+
+/**
+ * §9/§15 stale_epoch recovery for the writeRow refetchKeys hook,
+ * mirroring the JS reference client's refetchKeysAfterEpochMove exactly
+ * (app.js): the phone re-unlock from the STILL-HELD invite JSON is a
+ * guaranteed no-op — it re-derives the SAME keys and epoch, so the
+ * retry re-sends the same stale ep. Instead:
+ *
+ *   (a) GET /config with the CURRENT AUTH_UI bearer (§3: the config ep
+ *       is the write authority);
+ *   (b) ep unchanged -> null (a race, not an epoch move: surface the
+ *       stale_epoch error — the user re-unlocks);
+ *   (c) password path (keys.kek held): re-unwrap AES1 from the
+ *       REFRESHED wrapped blob with the EXISTING KEK (no argon2id
+ *       re-run), re-derive subkeys, cross-check the derived AUTH_UI
+ *       against the current one (a mismatch means tokens rotated,
+ *       §8.4 -> null), adopt the new ep and return the fresh keys;
+ *   (d) passwordless invites cannot re-derive -> null (re-unlock with
+ *       a fresh invite, §15 Type B).
+ *
+ * Returning null surfaces as writeRow's "re-unlock required" error. A
+ * failed /config fetch (e.g. the bearer was rejected after a token
+ * rotation) propagates its typed error, like the reference. The caller
+ * owns the keys: adopt the returned keys (RAM-only) for later writes.
+ */
+export async function refetchKeysAfterEpochMove(
+  client: ClockClient,
+  keys: ClockKeys,
+  options: RefetchKeysAfterEpochMoveOptions = {}
+): Promise<ClockKeys | null> {
+  const config = await client.getConfig(options.signal);
+  if (config.ep === keys.ep) return null; // race, not an epoch move
+  if (keys.kek === undefined) return null; // passwordless: cannot re-derive
+  let aes1: Uint8Array;
+  try {
+    aes1 = await unwrapAes1(keys.kek, base64ToBytes(config.wrapped));
+  } catch {
+    return null; // wrap moved under a new password (§15 Type A) -> re-unlock
+  }
+  const subkeys = await deriveSubkeys(aes1);
+  if (subkeys.authUiHex !== keys.authUiHex)
+    return null; // tokens rotated (§8.4) / AES1 replaced -> re-unlock
+  return { ...subkeys, kek: keys.kek, ep: config.ep };
 }
 
 export interface DeleteRowOptions {

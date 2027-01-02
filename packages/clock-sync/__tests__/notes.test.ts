@@ -23,10 +23,13 @@ import {
   bytesToHex,
   ClockClient,
   type ClockKeys,
+  concatBytes,
   decryptRow,
   deleteNote,
+  deriveKekFromPassword,
   deriveSubkeys,
   encryptRow,
+  gcmEncrypt,
   isNoteId,
   newNoteId,
   NOTE_NAMESPACE,
@@ -34,10 +37,13 @@ import {
   noteFromRow,
   type NotePayload,
   type NoteRow,
+  parseInvite,
   pullNotes,
   pushNotes,
   randomBytes,
+  refetchKeysAfterEpochMove,
   type RowManifestEntry,
+  utf8ToBytes,
   validateNotePayload,
   writeRow
 } from "../src/index.js";
@@ -333,14 +339,20 @@ describe("pullNotes (v1 read model end-to-end)", () => {
 function createWriteMockFetch() {
   const responses = new Map<string, MockResponse[]>();
   const last = new Map<string, MockResponse>();
-  const calls: { method: string; url: string; body?: string }[] = [];
+  const calls: {
+    method: string;
+    url: string;
+    body?: string;
+    headers?: unknown;
+  }[] = [];
   const fetchMock = async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
     calls.push({
       method,
       url,
-      body: typeof init?.body === "string" ? init.body : undefined
+      body: typeof init?.body === "string" ? init.body : undefined,
+      headers: init?.headers
     });
     const key = `${method} ${url}`;
     const queue = responses.get(key);
@@ -830,5 +842,267 @@ describe("§9a R1 ver floor on ingest (note row)", () => {
         (call) => call.method === "GET" && call.url.endsWith(`/rows/${id}`)
       )
     ).toHaveLength(2); // drop + re-fetch once (§9a R1)
+  });
+});
+
+// ------------------------------- malformed manifest entries (skip + count)
+
+describe("pullNotes: malformed manifest entries are skipped, not fatal", () => {
+  it("returns the good rows and counts the bad entries (no throw)", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const goodA = noteId(20);
+    const goodB = noteId(21);
+    for (const [id, title] of [
+      [goodA, "A"],
+      [goodB, "B"]
+    ] as const) {
+      const envelope = await encryptRow(keys.kData, id, 1, 1, {
+        title,
+        text: "body",
+        edited_at: 1,
+        pinned: false
+      });
+      mock.respond("GET", `${BASE_URL}/rows/${id}`, {
+        status: 200,
+        body: JSON.stringify(envelope)
+      });
+    }
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: configBody(1)
+    });
+    mock.respond("GET", `${BASE_URL}/rows`, {
+      status: 200,
+      body: JSON.stringify({
+        rows: [
+          { id: goodA, ver: 1, ep: 1 },
+          "garbage", // not an object
+          { id: goodB, ver: 1, ep: 1 },
+          { id: "note:not-a-uuid", ver: 1, ep: 1 }, // §6/namespace shape
+          null,
+          { id: goodA, ver: 0, ep: 1 } // ver < 1
+        ]
+      })
+    });
+    const result = await pullNotes(client, keys);
+    expect(result.notes.map((note) => note.title)).toEqual(["A", "B"]);
+    expect(result.badManifestEntries).toBe(3);
+    expect(result.manifestCount).toBe(2);
+  });
+
+  it("still throws when the top-level rows is not an array (server-shape break)", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: configBody(1)
+    });
+    mock.respond("GET", `${BASE_URL}/rows`, {
+      status: 200,
+      body: '{"rows":"nope"}'
+    });
+    await expect(pullNotes(client, keys)).rejects.toMatchObject({
+      name: "ProtocolError"
+    });
+  });
+});
+
+// --------------------------- §15 refetchKeysAfterEpochMove (stale_epoch)
+
+const TEST_PARAMS = { m_kib: 65536, t: 3, p: 1 };
+
+/** Password-path keys (real argon2id) + a wrap factory for /config bodies. */
+async function makePasswordKeys(ep = 1) {
+  const password = "unit-test-password-" + bytesToHex(randomBytes(16));
+  const aes1 = randomBytes(32);
+  const salt = randomBytes(16);
+  const kek = await deriveKekFromPassword(password, salt, TEST_PARAMS);
+  const subkeys = await deriveSubkeys(aes1);
+  const keys: ClockKeys = { ...subkeys, ep, kek };
+  const wrapUnder = async (k: Uint8Array, inner: Uint8Array) => {
+    const nonce = randomBytes(12);
+    const ct = await gcmEncrypt(k, nonce, inner, utf8ToBytes("boot"));
+    return bytesToBase64(concatBytes(nonce, ct));
+  };
+  const configFor = async (configEp: number, inner: Uint8Array) =>
+    JSON.stringify({
+      kdf: "argon2id",
+      kdf_params: { ...TEST_PARAMS },
+      salt: bytesToHex(salt),
+      wrapped: await wrapUnder(kek, inner),
+      ep: configEp,
+      ver: 2
+    });
+  return { keys, aes1, kek, configFor, wrapUnder };
+}
+
+describe("refetchKeysAfterEpochMove (§9 stale_epoch recovery)", () => {
+  it("re-derives from the refreshed wrap with the existing KEK when the ep moved", async () => {
+    const mock = createWriteMockFetch();
+    const { keys, aes1, configFor } = await makePasswordKeys(1);
+    const client = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock.fetchMock
+    });
+    // ep moved to 2; the wrap still carries the SAME AES1 (Type B without
+    // a token rotation) — re-derivable with the existing KEK.
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: await configFor(2, aes1)
+    });
+    const fresh = await refetchKeysAfterEpochMove(client, keys);
+    expect(fresh).not.toBeNull();
+    expect(fresh?.ep).toBe(2);
+    expect(fresh?.authUiHex).toBe(keys.authUiHex);
+    expect(bytesToHex(fresh?.kData as Uint8Array)).toBe(
+      bytesToHex(keys.kData)
+    );
+    expect(bytesToHex(fresh?.kek as Uint8Array)).toBe(bytesToHex(keys.kek as Uint8Array));
+    // The /config refetch rode the CURRENT AUTH_UI bearer.
+    const configCall = mock.calls.find(
+      (call) => call.method === "GET" && call.url.endsWith("/config")
+    );
+    expect(configCall?.headers).toMatchObject({
+      Authorization: `Bearer ${keys.authUiHex}`
+    });
+  });
+
+  it("returns null on an ep race, a passwordless invite, rotated tokens or a new password", async () => {
+    const mock = createWriteMockFetch();
+    const { keys, aes1, configFor, wrapUnder, kek } = await makePasswordKeys(1);
+    const client = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock.fetchMock
+    });
+    // ep unchanged -> a race, not an epoch move: surface the stale_epoch.
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: await configFor(1, aes1)
+    });
+    expect(await refetchKeysAfterEpochMove(client, keys)).toBeNull();
+
+    // Passwordless keys carry no KEK: cannot re-derive -> re-unlock.
+    const passwordless: ClockKeys = {
+      ...keys,
+      kek: undefined,
+      ep: 1
+    };
+    expect(await refetchKeysAfterEpochMove(client, passwordless)).toBeNull();
+
+    // ep moved but AES1 was replaced (tokens rotated, §8.4/§15 Type B):
+    // derived AUTH_UI != current -> null, even though ep moved.
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: await configFor(2, randomBytes(32))
+    });
+    expect(await refetchKeysAfterEpochMove(client, keys)).toBeNull();
+
+    // ep moved but the wrap moved under a NEW password (§15 Type A):
+    // the old KEK cannot unwrap it -> null.
+    const otherKek = await deriveKekFromPassword(
+      "another-password-" + bytesToHex(randomBytes(16)),
+      randomBytes(16),
+      TEST_PARAMS
+    );
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: JSON.stringify({
+        kdf: "argon2id",
+        kdf_params: { ...TEST_PARAMS },
+        salt: bytesToHex(randomBytes(16)),
+        wrapped: await wrapUnder(otherKek, aes1),
+        ep: 2,
+        ver: 2
+      })
+    });
+    expect(await refetchKeysAfterEpochMove(client, keys)).toBeNull();
+    expect(kek.length).toBe(32); // KEK still held by the caller (RAM)
+  });
+
+  it("writeRow retries successfully through the hook after a 400 stale_epoch", async () => {
+    const mock = createWriteMockFetch();
+    const { keys, aes1, configFor } = await makePasswordKeys(1);
+    const client = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock.fetchMock
+    });
+    const id = noteId(30);
+    const payload: NotePayload = {
+      title: "t",
+      text: "b",
+      edited_at: 1,
+      pinned: false
+    };
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 400,
+      body: '{"error":"stale_epoch"}'
+    });
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: await configFor(2, aes1)
+    });
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: storedEnvelopeBody(id, 1, 2)
+    });
+    const refetchKeys = vi.fn(() => refetchKeysAfterEpochMove(client, keys));
+    const result = await writeRow(client, keys, id, () => payload, {
+      refetchKeys
+    });
+    expect(refetchKeys).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ id, ver: 1, ep: 2 });
+    const retry = JSON.parse(mock.calls[2].body ?? "{}");
+    expect(retry.ver).toBe(1); // same ver, fresh nonce, new ep
+    expect(retry.ep).toBe(2);
+    // AES1 was unchanged, so the retry decrypts under the same K_data.
+    const decrypted = await decryptRow(keys.kData, {
+      id,
+      ver: retry.ver,
+      ep: retry.ep,
+      nonce: retry.nonce,
+      ct: retry.ct
+    });
+    expect(decrypted.payload).toEqual(payload);
+  });
+
+  it("writeRow surfaces re-unlock when the hook returns null (rotated tokens)", async () => {
+    const mock = createWriteMockFetch();
+    const { keys, configFor } = await makePasswordKeys(1);
+    const client = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock.fetchMock
+    });
+    const id = noteId(31);
+    const payload: NotePayload = {
+      title: "t",
+      text: "b",
+      edited_at: 1,
+      pinned: false
+    };
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 400,
+      body: '{"error":"stale_epoch"}'
+    });
+    // ep moved to 2 under a NEW AES1: AUTH_UI rotated -> the hook
+    // returns null -> writeRow surfaces "re-unlock required" (§15 Type B).
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: await configFor(2, randomBytes(32))
+    });
+    const refetchKeys = vi.fn(() => refetchKeysAfterEpochMove(client, keys));
+    await expect(
+      writeRow(client, keys, id, () => payload, { refetchKeys })
+    ).rejects.toMatchObject({
+      code: "stale_epoch",
+      message: /re-unlock required/
+    });
+    expect(refetchKeys).toHaveBeenCalledTimes(1);
+    // Exactly one PUT attempt: the retry never re-sent the stale ep.
+    expect(mock.calls.filter((call) => call.method === "PUT")).toHaveLength(1);
   });
 });

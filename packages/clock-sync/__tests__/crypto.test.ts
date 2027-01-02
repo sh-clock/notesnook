@@ -255,7 +255,7 @@ async function makePasswordInvite() {
     wrapped: bytesToBase64(wrapped),
     auth_ui: subkeys.authUiHex
   };
-  return { password, aes1, invite, subkeys };
+  return { password, aes1, salt, kek, invite, subkeys };
 }
 
 describe("parseInvite (§8.6, §9a R4)", () => {
@@ -380,5 +380,24 @@ describe("unlockInvite (§8.6 first-unlock path)", () => {
       argon2id: async () => kek
     });
     expect(keys.authUiHex).toBe(subkeys.authUiHex);
+  });
+
+  it("keeps the KEK on password keys only (RAM-only, for §15 re-derivation)", async () => {
+    const { password, invite, kek } = await makePasswordInvite();
+    const keys = await unlockInvite(parseInvite(invite), password);
+    expect(keys.kek).toBeDefined();
+    expect(bytesToHex(keys.kek as Uint8Array)).toBe(bytesToHex(kek));
+    // Passwordless keys cannot re-derive after an epoch move — no KEK.
+    const aes1 = randomBytes(32);
+    const subkeys = await deriveSubkeys(aes1);
+    const passwordless = await unlockInvite(
+      parseInvite({
+        v: 1,
+        ep: 2,
+        aes1: bytesToBase64(aes1),
+        auth_ui: subkeys.authUiHex
+      })
+    );
+    expect(passwordless.kek).toBeUndefined();
   });
 });

@@ -27,7 +27,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * note rolls off the oldest row (§13). Keys live in React state (RAM)
  * only — the invite, password and derived keys are never written to
  * SettingsService, the database or the filesystem. On stale_epoch the
- * write path re-unlocks from the RAM-held invite once (§15 Type B).
+ * write path refetches /config and re-derives from the refreshed wrap
+ * with the existing KEK once (refetchKeysAfterEpochMove, §15 Type B);
+ * when that is impossible (passwordless invite, rotated tokens) the
+ * error surfaces and the user re-unlocks with a fresh invite.
  */
 
 import {
@@ -39,6 +42,7 @@ import {
   parseInvite,
   pullNotes,
   pushNotes,
+  refetchKeysAfterEpochMove,
   unlockInvite
 } from "@notesnook/clock-sync";
 import { useThemeColors } from "@notesnook/theme";
@@ -54,6 +58,8 @@ type SyncStatus = {
   ep: number;
   lastSync: string;
   noteCount: number;
+  /** Malformed manifest entries skipped by the pull (webui "(+N bad)"). */
+  badManifestEntries: number;
 };
 
 /** Editor state: `id` undefined means a brand-new note. */
@@ -92,18 +98,20 @@ export function ClockSyncDebug() {
     });
 
   /**
-   * §9 stale_epoch hook: re-unlock from the RAM-held invite and upgrade
-   * the screen's keys (still RAM-only). A stale invite re-surfaces the
-   * error — the user needs a fresh invite (§8.6/§15 Type B).
+   * §9 stale_epoch hook, mirroring the JS reference client's
+   * refetchKeysAfterEpochMove: GET /config with the CURRENT AUTH_UI
+   * bearer and, only when the ep actually moved, re-unwrap AES1 from the
+   * REFRESHED wrapped blob with the EXISTING KEK (password path; the
+   * KEK rides in the RAM-held keys). Re-unlocking from the invite JSON
+   * still in state would re-derive the SAME stale keys and epoch, so
+   * the retry could never succeed. Returns null (re-unlock required,
+   * §15 Type B) on an ep race, a passwordless invite, a wrap that moved
+   * under a new password, or rotated tokens.
    */
   const refetchKeys = async (): Promise<ClockKeys | null> => {
-    if (!inviteText || !keys) return null;
-    const invite = parseInvite(inviteText.trim());
-    const fresh = await unlockInvite(
-      invite,
-      password && password.length > 0 ? password : undefined
-    );
-    setKeys(fresh);
+    if (!keys) return null;
+    const fresh = await refetchKeysAfterEpochMove(makeClient(), keys);
+    if (fresh) setKeys(fresh);
     return fresh;
   };
 
@@ -138,7 +146,8 @@ export function ClockSyncDebug() {
       setStatus({
         ep: result.configEp,
         lastSync: new Date().toLocaleString(),
-        noteCount: result.notes.length
+        noteCount: result.notes.length,
+        badManifestEntries: result.badManifestEntries
       });
       if (result.epochMoved || result.undecryptable.length > 0) {
         setError(
@@ -168,7 +177,7 @@ export function ClockSyncDebug() {
         }
       ], {
         currentNotes: notes,
-        refetchKeys: inviteText ? refetchKeys : undefined
+        refetchKeys
       });
       const saved = result.pushed[0];
       const evictedIds = new Set(result.evicted.map((note) => note.id));
@@ -283,7 +292,11 @@ export function ClockSyncDebug() {
 
       {status ? (
         <Paragraph size={12}>
-          {`ep=${status.ep}, last sync=${status.lastSync}, notes=${status.noteCount}`}
+          {`ep=${status.ep}, last sync=${status.lastSync}, notes=` +
+            `${status.noteCount}` +
+            (status.badManifestEntries > 0
+              ? ` (+${status.badManifestEntries} bad)`
+              : "")}
         </Paragraph>
       ) : null}
 

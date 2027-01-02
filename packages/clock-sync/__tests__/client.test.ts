@@ -215,21 +215,48 @@ describe("ClockClient transport (§4/§5)", () => {
     await expect(client.getConfig()).resolves.toMatchObject({ ep: 1 });
   });
 
-  it("validates manifest entries and row ids (§6 charset)", async () => {
+  it("skips and counts malformed manifest entries (§9a R4, not session-fatal)", async () => {
     const { client } = await makeClient(mock.fetchMock);
+    const good = [
+      { id: "note:123e4567-e89b-42d3-a456-426614174000", ver: 2, ep: 1 },
+      { id: "todo:123e4567-e89b-42d3-a456-426614174000", ver: 1, ep: 3 }
+    ];
     mock.respond(`${BASE_URL}/rows`, {
       status: 200,
       body: JSON.stringify({
-        rows: [{ id: "NOT-VALID", ver: 1, ep: 1 }]
+        rows: [
+          ...good,
+          { id: "NOT-VALID", ver: 1, ep: 1 }, // §6 charset violation
+          "garbage", // not an object
+          null,
+          { id: "note:123e4567-e89b-42d3-a456-426614174001", ver: 0, ep: 1 },
+          { id: "note:123e4567-e89b-42d3-a456-426614174002", ver: 1, ep: 1.5 },
+          { ver: 1, ep: 1 }, // missing id
+          [] // an array is not an entry
+        ]
       })
     });
-    await expect(client.getRowsManifest()).rejects.toMatchObject({
-      name: "ProtocolError"
-    });
+    const manifest = await client.getRowsManifest();
+    expect(manifest.rows).toEqual(good);
+    expect(manifest.badManifestEntries).toBe(7);
+  });
+
+  it("rejects a manifest whose top-level rows is not an array (server-shape break)", async () => {
+    const { client } = await makeClient(mock.fetchMock);
+    for (const body of ['{"rows":"nope"}', "{}", '"[]"', "null"]) {
+      mock.respond(`${BASE_URL}/rows`, { status: 200, body });
+      await expect(client.getRowsManifest()).rejects.toMatchObject({
+        name: "ProtocolError"
+      });
+    }
+  });
+
+  it("rejects a bad row id before hitting the wire (§6 charset)", async () => {
+    const { client } = await makeClient(mock.fetchMock);
     await expect(client.getRow("UPPERCASE")).rejects.toMatchObject({
       code: "row_invalid"
     });
-    expect(mock.calls).toHaveLength(1); // getRow never hit the wire
+    expect(mock.calls).toHaveLength(0); // getRow never hit the wire
   });
 });
 

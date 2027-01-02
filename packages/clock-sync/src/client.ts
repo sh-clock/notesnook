@@ -67,6 +67,19 @@ export interface RowManifestEntry {
   ep: number;
 }
 
+/**
+ * GET /rows outcome (§9): the valid entries plus a count of malformed
+ * ones. One bad entry is NOT session-fatal — it is skipped and counted
+ * (surfaced like the webui's "(+N bad)" and trudido's
+ * TodoSyncReport.badManifestEntries); a manifest whose top-level `rows`
+ * is not an array is a server-shape break and stays a hard error.
+ */
+export interface RowsManifest {
+  rows: RowManifestEntry[];
+  /** Manifest entries that failed typed validation and were skipped. */
+  badManifestEntries: number;
+}
+
 /** §9 PUT /rows/{id} 200 body: the stored/current envelope, or the
  *  deleted maxver floor (row absent; the writer rebases onto maxver+1). */
 export type PutRowOutcome =
@@ -318,8 +331,14 @@ export class ClockClient {
     return validateConfig(await this.getJson("/config", signal));
   }
 
-  /** GET /rows manifest (§9): clear metadata only, excludes the config row. */
-  async getRowsManifest(signal?: AbortSignal): Promise<RowManifestEntry[]> {
+  /**
+   * GET /rows manifest (§9): clear metadata only, excludes the config
+   * row. Entries are typed-validated per §9a R4; malformed entries are
+   * skipped and counted (never session-fatal — one bad entry must not
+   * kill the whole sync), while a non-array `rows` is a server-shape
+   * break and throws.
+   */
+  async getRowsManifest(signal?: AbortSignal): Promise<RowsManifest> {
     const body = await this.getJson("/rows", signal);
     if (
       body === null ||
@@ -328,7 +347,14 @@ export class ClockClient {
     )
       throw new ProtocolError("GET /rows: malformed manifest");
     const rows = (body as Record<string, unknown>).rows as unknown[];
-    return rows.map((entry) => validateManifestEntry(entry));
+    const entries: RowManifestEntry[] = [];
+    let badManifestEntries = 0;
+    for (const entry of rows) {
+      const valid = tryManifestEntry(entry);
+      if (valid === null) badManifestEntries++;
+      else entries.push(valid);
+    }
+    return { rows: entries, badManifestEntries };
   }
 
   /** GET /rows/{id} (§9): the full envelope. */
@@ -446,16 +472,19 @@ export function validateConfig(value: unknown): ClockConfig {
   };
 }
 
-function validateManifestEntry(value: unknown): RowManifestEntry {
-  const entry = requireObject(value, "GET /rows entry");
-  if (typeof entry.id !== "string" || !ROW_ID_RE.test(entry.id))
-    throw new ProtocolError(
-      "GET /rows entry: id must match the §6 charset [a-z0-9:-], 1..64 chars"
-    );
-  if (!isU32(entry.ver) || entry.ver < 1)
-    throw new ProtocolError("GET /rows entry: ver must be a u32 >= 1");
-  if (!isU32(entry.ep) || entry.ep < 1)
-    throw new ProtocolError("GET /rows entry: ep must be a u32 >= 1");
+/**
+ * Typed per-entry validation (§9a R4) for manifest rows. Returns null
+ * for a non-shape entry instead of throwing — getRowsManifest skips and
+ * counts those (mirroring trudido's V5Manifest.skippedBad); only a
+ * non-array top-level `rows` is a hard server-shape break.
+ */
+function tryManifestEntry(value: unknown): RowManifestEntry | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return null;
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.id !== "string" || !ROW_ID_RE.test(entry.id)) return null;
+  if (!isU32(entry.ver) || entry.ver < 1) return null;
+  if (!isU32(entry.ep) || entry.ep < 1) return null;
   return { id: entry.id, ver: entry.ver, ep: entry.ep };
 }
 

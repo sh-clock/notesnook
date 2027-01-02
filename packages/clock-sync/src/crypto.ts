@@ -324,6 +324,15 @@ export interface Subkeys {
 export interface ClockKeys extends Subkeys {
   /** Epoch the keys are bound to (from the invite / last-seen config). */
   ep: number;
+  /**
+   * Password-derived KEK (argon2id), present ONLY on the password unlock
+   * path (passwordless invites never see a KEK). Held RAM-only with the
+   * rest of the keys so a §15 epoch move can re-unwrap AES1 from a
+   * refreshed /config wrapped blob (see refetchKeysAfterEpochMove in
+   * notes.ts) without re-running the KDF; a passwordless client cannot
+   * re-derive and must re-unlock with a fresh invite.
+   */
+  kek?: Uint8Array;
 }
 
 /** HKDF subkeys from AES1 (§3). AUTH_CLOCK is never derived here. */
@@ -632,6 +641,7 @@ export async function unlockInvite(
   options: UnlockOptions = {}
 ): Promise<ClockKeys> {
   let aes1: Uint8Array;
+  let kek: Uint8Array | undefined;
   if (invite.passwordless) {
     if (password !== undefined && password !== "")
       throw new ClockSyncError(
@@ -661,7 +671,7 @@ export async function unlockInvite(
       t: intParam(invite.kdfParams, "t", KDF_DEFAULT.t),
       p: intParam(invite.kdfParams, "p", KDF_DEFAULT.p)
     };
-    const kek = await deriveKekFromPassword(
+    kek = await deriveKekFromPassword(
       password,
       invite.salt as Uint8Array,
       params,
@@ -675,5 +685,8 @@ export async function unlockInvite(
       "auth_ui_mismatch",
       "AUTH_UI cross-check failed: invite is corrupt or mistyped"
     );
-  return { ...subkeys, ep: invite.ep };
+  // Password path only: keep the KEK with the keys so a §15 epoch move
+  // can re-unwrap a refreshed wrap (refetchKeysAfterEpochMove) without
+  // re-running argon2id. Passwordless keys carry no KEK by construction.
+  return { ...subkeys, ep: invite.ep, ...(kek !== undefined ? { kek } : {}) };
 }
