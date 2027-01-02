@@ -241,12 +241,12 @@ export function ClockSyncDebug() {
       }}
     >
       <Notice
-        text="Debug tool. Keys are kept in RAM only; invite and password are never persisted."
+        text="Debug-grade — keys never persisted."
         type="alert"
       />
 
       <Input
-        placeholder="Server URL e.g. https://clock.example.com"
+        placeholder="https://clock.example.com"
         autoCapitalize="none"
         autoCorrect={false}
         keyboardType="url"
@@ -262,7 +262,7 @@ export function ClockSyncDebug() {
         onChangeText={setInviteText}
       />
       <Input
-        placeholder="Password (empty for passwordless invites)"
+        placeholder="Password (empty if passwordless)"
         secureTextEntry
         value={password}
         onChangeText={setPassword}
