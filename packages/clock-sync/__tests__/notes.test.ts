@@ -17,22 +17,29 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   bytesToBase64,
   bytesToHex,
   ClockClient,
   type ClockKeys,
+  decryptRow,
+  deleteNote,
   deriveSubkeys,
   encryptRow,
   isNoteId,
+  newNoteId,
   NOTE_NAMESPACE,
   NOTES_WORKING_SET_CAP,
   noteFromRow,
+  type NotePayload,
+  type NoteRow,
   pullNotes,
+  pushNotes,
   randomBytes,
   type RowManifestEntry,
-  validateNotePayload
+  validateNotePayload,
+  writeRow
 } from "../src/index.js";
 
 function noteId(index: number): string {
@@ -312,5 +319,516 @@ describe("pullNotes (v1 read model end-to-end)", () => {
     expect(result.keysEp).toBe(1);
     expect(result.configEp).toBe(2);
     expect(result.notes[0].title).toBe("re-keyed");
+  });
+});
+
+// ------------------------------------------------- §9 write path (v2)
+
+/**
+ * Sequential mock fetch for the write path: responses are queued per
+ * `${method} ${url}` (FIFO); an empty queue repeats the last response.
+ * Queued bodies mirror the §9 server arbitration exactly (stored/current
+ * envelopes, the deleted maxver floor, 400 stale_epoch, 429 + Retry-After).
+ */
+function createWriteMockFetch() {
+  const responses = new Map<string, MockResponse[]>();
+  const last = new Map<string, MockResponse>();
+  const calls: { method: string; url: string; body?: string }[] = [];
+  const fetchMock = async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    calls.push({
+      method,
+      url,
+      body: typeof init?.body === "string" ? init.body : undefined
+    });
+    const key = `${method} ${url}`;
+    const queue = responses.get(key);
+    const response =
+      queue !== undefined && queue.length > 0
+        ? (queue.shift() as MockResponse)
+        : last.get(key);
+    if (response === undefined) return new Response("", { status: 404 });
+    last.set(key, response);
+    return new Response(response.body ?? "", {
+      status: response.status,
+      headers: response.headers
+    });
+  };
+  return {
+    fetchMock: fetchMock as unknown as typeof fetch,
+    respond(method: string, url: string, response: MockResponse) {
+      const key = `${method} ${url}`;
+      const queue = responses.get(key) ?? [];
+      queue.push(response);
+      responses.set(key, queue);
+    },
+    calls
+  };
+}
+
+/** Canned "stored envelope" 200 body (writeRow only inspects its ver). */
+function storedEnvelopeBody(id: string, ver: number, ep = 1): string {
+  return JSON.stringify({
+    id,
+    ver,
+    ep,
+    nonce: "AAAAAAAAAAAAAAAAAAAAAA==",
+    ct: "AAAA"
+  });
+}
+
+function configBody(ep = 1): string {
+  return JSON.stringify({
+    kdf: "argon2id",
+    kdf_params: { m_kib: 65536, t: 3, p: 1 },
+    salt: bytesToHex(randomBytes(16)),
+    wrapped: bytesToBase64(randomBytes(60)),
+    ep,
+    ver: 1
+  });
+}
+
+async function makeWriteClient(fetchImpl: typeof fetch) {
+  const subkeys = await deriveSubkeys(randomBytes(32));
+  const keys: ClockKeys = { ...subkeys, ep: 1 };
+  const client = new ClockClient({
+    baseUrl: BASE_URL,
+    authUiHex: subkeys.authUiHex,
+    fetchImpl
+  });
+  return { client, keys };
+}
+
+describe("writeRow (§9 PUT arbitration, mirrors lib/sync.js)", () => {
+  it("happy path: PUT ver = cached+1; the ct decrypts to the intent", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const id = noteId(1);
+    const payload: NotePayload = {
+      title: "Hello",
+      text: "World",
+      edited_at: 1700000000,
+      pinned: false
+    };
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: storedEnvelopeBody(id, 4)
+    });
+    const result = await writeRow(client, keys, id, () => payload, {
+      cachedVer: 3
+    });
+    expect(result).toMatchObject({ id, ver: 4, ep: 1 });
+    expect(mock.calls).toHaveLength(1);
+    const sent = JSON.parse(mock.calls[0].body ?? "{}");
+    // §9 body: exactly {ver, ep, nonce, ct} — the id rides the URL.
+    expect(Object.keys(sent).sort()).toEqual(["ct", "ep", "nonce", "ver"]);
+    expect(sent.ver).toBe(4);
+    expect(sent.ep).toBe(1);
+    const decrypted = await decryptRow(keys.kData, {
+      id,
+      ver: sent.ver,
+      ep: sent.ep,
+      nonce: sent.nonce,
+      ct: sent.ct
+    });
+    expect(decrypted.payload).toEqual(payload);
+  });
+
+  it("silent rebase (live row): adopts the server row, re-applies intent, retries at ver+1", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const id = noteId(2);
+    const serverPayload: NotePayload = {
+      title: "server",
+      text: "server body",
+      edited_at: 42,
+      pinned: true
+    };
+    const live = await encryptRow(keys.kData, id, 5, 1, serverPayload);
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: JSON.stringify(live) // current envelope: ver 5 > our ver 2
+    });
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: storedEnvelopeBody(id, 6)
+    });
+    const intent = (base: NotePayload | null): NotePayload =>
+      base === null
+        ? { title: "local", text: "local", edited_at: 1, pinned: false }
+        : { ...base, title: "rebased" };
+    const result = await writeRow(client, keys, id, intent, { cachedVer: 1 });
+    expect(result.ver).toBe(6);
+    expect(mock.calls).toHaveLength(2);
+    const first = JSON.parse(mock.calls[0].body ?? "{}");
+    const second = JSON.parse(mock.calls[1].body ?? "{}");
+    expect(first.ver).toBe(2); // cached 1 + 1
+    expect(second.ver).toBe(6); // adopted 5 + 1
+    // The retry re-applied the intent onto the ADOPTED server payload.
+    const decrypted = await decryptRow(keys.kData, {
+      id,
+      ver: 6,
+      ep: 1,
+      nonce: second.nonce,
+      ct: second.ct
+    });
+    expect(decrypted.payload).toEqual({ ...serverPayload, title: "rebased" });
+  });
+
+  it("rebase (deleted floor): adopts maxver and retries at maxver+1", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const id = noteId(3);
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: JSON.stringify({ id, ver: 7, deleted: true })
+    });
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: storedEnvelopeBody(id, 8)
+    });
+    const result = await writeRow(
+      client,
+      keys,
+      id,
+      () => ({ title: "t", text: "b", edited_at: 1, pinned: false }),
+      { cachedVer: 1 }
+    );
+    expect(result.ver).toBe(8);
+    expect(mock.calls).toHaveLength(2);
+    expect(JSON.parse(mock.calls[0].body ?? "{}").ver).toBe(2); // cached+1
+    expect(JSON.parse(mock.calls[1].body ?? "{}").ver).toBe(8); // maxver+1
+  });
+
+  it("stale_epoch: refetches keys and retries ONCE under the new ep", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const freshSubkeys = await deriveSubkeys(randomBytes(32));
+    const freshKeys: ClockKeys = { ...freshSubkeys, ep: 2 };
+    const id = noteId(4);
+    const payload: NotePayload = {
+      title: "t",
+      text: "b",
+      edited_at: 1,
+      pinned: false
+    };
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 400,
+      body: '{"error":"stale_epoch"}'
+    });
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: storedEnvelopeBody(id, 1, 2)
+    });
+    const refetchKeys = vi.fn(async () => freshKeys);
+    const result = await writeRow(client, keys, id, () => payload, {
+      refetchKeys
+    });
+    expect(result).toMatchObject({ ver: 1, ep: 2 });
+    expect(refetchKeys).toHaveBeenCalledTimes(1);
+    expect(mock.calls).toHaveLength(2);
+    const second = JSON.parse(mock.calls[1].body ?? "{}");
+    expect(second.ver).toBe(1); // same ver, fresh nonce, new ep
+    expect(second.ep).toBe(2);
+    // The retry was encrypted under the FRESH K_data.
+    const decrypted = await decryptRow(freshKeys.kData, {
+      id,
+      ver: 1,
+      ep: 2,
+      nonce: second.nonce,
+      ct: second.ct
+    });
+    expect(decrypted.payload).toEqual(payload);
+
+    // A second stale_epoch on the retry surfaces (only ONE retry).
+    const mock2 = createWriteMockFetch();
+    const client2 = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock2.fetchMock
+    });
+    mock2.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 400,
+      body: '{"error":"stale_epoch"}'
+    });
+    const refetch2 = vi.fn(async () => freshKeys);
+    await expect(
+      writeRow(client2, keys, id, () => payload, { refetchKeys: refetch2 })
+    ).rejects.toMatchObject({ name: "StaleEpochError" });
+    expect(refetch2).toHaveBeenCalledTimes(1);
+    expect(mock2.calls).toHaveLength(2);
+
+    // Without a refetchKeys hook the error surfaces immediately.
+    const mock3 = createWriteMockFetch();
+    const client3 = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock3.fetchMock
+    });
+    mock3.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 400,
+      body: '{"error":"stale_epoch"}'
+    });
+    await expect(
+      writeRow(client3, keys, id, () => payload)
+    ).rejects.toMatchObject({ name: "StaleEpochError" });
+    expect(mock3.calls).toHaveLength(1);
+  });
+
+  it("429: Retry-After pacing within the bounded 5-pause / 30s budget", async () => {
+    // Recovers: two 429s (Retry-After: 2) then stored.
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const id = noteId(5);
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 429,
+      body: '{"error":"rate"}',
+      headers: { "Retry-After": "2" }
+    });
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 429,
+      body: '{"error":"rate"}',
+      headers: { "Retry-After": "2" }
+    });
+    mock.respond("PUT", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: storedEnvelopeBody(id, 1)
+    });
+    const sleep = vi.fn(async () => {});
+    const result = await writeRow(
+      client,
+      keys,
+      id,
+      () => ({ title: "t", text: "b", edited_at: 1, pinned: false }),
+      { sleep }
+    );
+    expect(result.ver).toBe(1);
+    expect(sleep.mock.calls).toEqual([[2000], [2000]]);
+    expect(mock.calls).toHaveLength(3);
+
+    // Budget bound: Retry-After 10s — three pauses reach the 30s budget,
+    // the fourth 429 gives up instead of sleeping past it.
+    const mock2 = createWriteMockFetch();
+    const client2 = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock2.fetchMock
+    });
+    const id2 = noteId(6);
+    mock2.respond("PUT", `${BASE_URL}/rows/${id2}`, {
+      status: 429,
+      body: '{"error":"rate"}',
+      headers: { "Retry-After": "10" }
+    });
+    const sleep2 = vi.fn(async () => {});
+    await expect(
+      writeRow(
+        client2,
+        keys,
+        id2,
+        () => ({ title: "t", text: "b", edited_at: 1, pinned: false }),
+        { sleep: sleep2 }
+      )
+    ).rejects.toMatchObject({ code: "rate" });
+    expect(mock2.calls).toHaveLength(4);
+    expect(sleep2.mock.calls).toEqual([[10000], [10000], [10000]]);
+
+    // Retry-count bound: no Retry-After header (defaults to 1s) — gives
+    // up after 5 pauses / 6 attempts.
+    const mock3 = createWriteMockFetch();
+    const client3 = new ClockClient({
+      baseUrl: BASE_URL,
+      authUiHex: keys.authUiHex,
+      fetchImpl: mock3.fetchMock
+    });
+    const id3 = noteId(7);
+    mock3.respond("PUT", `${BASE_URL}/rows/${id3}`, {
+      status: 429,
+      body: '{"error":"rate"}'
+    });
+    const sleep3 = vi.fn(async () => {});
+    await expect(
+      writeRow(
+        client3,
+        keys,
+        id3,
+        () => ({ title: "t", text: "b", edited_at: 1, pinned: false }),
+        { sleep: sleep3 }
+      )
+    ).rejects.toMatchObject({ code: "rate" });
+    expect(mock3.calls).toHaveLength(6); // initial PUT + 5 paced retries
+    expect(sleep3.mock.calls).toHaveLength(5);
+    expect(sleep3.mock.calls[0]).toEqual([1000]);
+  });
+});
+
+describe("deleteNote/deleteRow (§9 ver-conditioned DELETE)", () => {
+  it("maps the three legal 200 bodies: idempotent, floor, rebase re-delete", async () => {
+    const mock = createWriteMockFetch();
+    const { client } = await makeWriteClient(mock.fetchMock);
+
+    // 200 {} — the row was already absent: idempotent.
+    const a = noteId(8);
+    mock.respond("DELETE", `${BASE_URL}/rows/${a}?ver=3`, {
+      status: 200,
+      body: "{}"
+    });
+    expect(await deleteNote(client, a, 3)).toEqual({ id: a });
+
+    // 200 {deleted:true, ver} — absent; the maxver floor is reported.
+    const b = noteId(9);
+    mock.respond("DELETE", `${BASE_URL}/rows/${b}?ver=3`, {
+      status: 200,
+      body: JSON.stringify({ id: b, ver: 9, deleted: true })
+    });
+    expect(await deleteNote(client, b, 3)).toEqual({ id: b, floor: 9 });
+
+    // 200 + current ver — rebase: re-delete at the returned ver.
+    const c = noteId(10);
+    mock.respond("DELETE", `${BASE_URL}/rows/${c}?ver=3`, {
+      status: 200,
+      body: JSON.stringify({
+        id: c,
+        ver: 5,
+        ep: 1,
+        nonce: "AAAAAAAAAAAAAAAAAAAAAA==",
+        ct: "AAAA"
+      })
+    });
+    mock.respond("DELETE", `${BASE_URL}/rows/${c}?ver=5`, {
+      status: 200,
+      body: "{}"
+    });
+    expect(await deleteNote(client, c, 3)).toEqual({ id: c });
+    const deletes = mock.calls.filter((call) => call.method === "DELETE");
+    expect(deletes).toHaveLength(4);
+    expect(deletes[3].url.endsWith(`rows/${c}?ver=5`)).toBe(true);
+  });
+});
+
+describe("pushNotes (§13 roll-off at the 64-note cap)", () => {
+  it("a 65th note evicts the OLDEST by edited_at; updates never evict", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const current: NoteRow[] = [];
+    for (let i = 0; i < NOTES_WORKING_SET_CAP; i++) {
+      current.push({
+        id: noteId(i + 1),
+        ver: 1,
+        ep: 1,
+        title: `Note ${i}`,
+        text: "body",
+        editedAt: 1000 + i, // noteId(1) is the OLDEST
+        pinned: false
+      });
+    }
+
+    // Pushing a NEW note over the cap: ver-conditioned DELETE rolls off
+    // the oldest row (the DELETE floor is surfaced).
+    const fresh = noteId(200);
+    mock.respond("PUT", `${BASE_URL}/rows/${fresh}`, {
+      status: 200,
+      body: storedEnvelopeBody(fresh, 1)
+    });
+    const oldest = current[0];
+    mock.respond("DELETE", `${BASE_URL}/rows/${oldest.id}?ver=1`, {
+      status: 200,
+      body: JSON.stringify({ id: oldest.id, ver: 4, deleted: true })
+    });
+    let result = await pushNotes(
+      client,
+      keys,
+      [{ id: fresh, title: "New", text: "note", editedAt: 999999 }],
+      { currentNotes: current, now: () => 0 }
+    );
+    expect(result.pushed).toHaveLength(1);
+    expect(result.pushed[0]).toMatchObject({ id: fresh, ver: 1 });
+    expect(result.evicted).toEqual([{ id: oldest.id, floor: 4 }]);
+
+    // Updating an EXISTING note at cap: no eviction, edited_at = now.
+    const existing = current[1];
+    mock.respond("PUT", `${BASE_URL}/rows/${existing.id}`, {
+      status: 200,
+      body: storedEnvelopeBody(existing.id, 2)
+    });
+    result = await pushNotes(
+      client,
+      keys,
+      [{ id: existing.id, title: "upd", text: "upd" }],
+      { currentNotes: current, now: () => 123 }
+    );
+    expect(result.pushed[0]).toMatchObject({
+      id: existing.id,
+      ver: 2,
+      editedAt: 123
+    });
+    expect(result.evicted).toEqual([]);
+    expect(
+      mock.calls.filter((call) => call.method === "DELETE")
+    ).toHaveLength(1); // still just the roll-off above
+    const updatePut = mock.calls
+      .filter((call) => call.method === "PUT" && call.url.endsWith(existing.id))
+      .map((call) => JSON.parse(call.body ?? "{}"))[0];
+    const decrypted = await decryptRow(keys.kData, {
+      id: existing.id,
+      ver: 2,
+      ep: 1,
+      nonce: updatePut.nonce,
+      ct: updatePut.ct
+    });
+    expect(decrypted.payload).toEqual({
+      title: "upd",
+      text: "upd",
+      edited_at: 123,
+      pinned: false
+    });
+  });
+
+  it("generates fresh note:{uuid4} ids for new notes", () => {
+    const id = newNoteId();
+    expect(isNoteId(id)).toBe(true);
+    expect(newNoteId()).not.toBe(id);
+  });
+});
+
+describe("§9a R1 ver floor on ingest (note row)", () => {
+  it("rejects a stale envelope under a fresh manifest ver, keeps the cache", async () => {
+    const mock = createWriteMockFetch();
+    const { client, keys } = await makeWriteClient(mock.fetchMock);
+    const id = noteId(11);
+    const stale = await encryptRow(keys.kData, id, 3, 1, {
+      title: "stale",
+      text: "s",
+      edited_at: 1,
+      pinned: false
+    });
+    mock.respond("GET", `${BASE_URL}/config`, {
+      status: 200,
+      body: configBody(1)
+    });
+    mock.respond("GET", `${BASE_URL}/rows`, {
+      status: 200,
+      body: JSON.stringify({ rows: [{ id, ver: 5, ep: 1 }] })
+    });
+    // The server replays the stale (ver <= cached) envelope twice.
+    mock.respond("GET", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: JSON.stringify(stale)
+    });
+    mock.respond("GET", `${BASE_URL}/rows/${id}`, {
+      status: 200,
+      body: JSON.stringify(stale)
+    });
+    const result = await pullNotes(client, keys, {
+      cachedVers: new Map([[id, 3]])
+    });
+    expect(result.inconsistent).toEqual([id]);
+    expect(result.notes).toEqual([]);
+    expect(
+      mock.calls.filter(
+        (call) => call.method === "GET" && call.url.endsWith(`/rows/${id}`)
+      )
+    ).toHaveLength(2); // drop + re-fetch once (§9a R1)
   });
 });

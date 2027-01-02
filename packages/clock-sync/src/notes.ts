@@ -33,14 +33,33 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * all live note: rows are fetched and the cap is applied after decrypt;
  * rows beyond the cap stay on the server untouched (NOT deleted).
  *
- * v1 scope (honest): READ-ONLY. The §9 PUT surface exists but this package
- * does not write notes, and it does NOT touch Notesnook's internal
- * database — pullNotes() returns a typed list and that is where v1 stops.
- * Wiring it into the mobile note editor / import pipeline is wave-6 work.
+ * v2 adds the §9 WRITE path (mirroring the cross-verified reference
+ * client lib/sync.js exactly): writeRow (PUT with ver = cached+1, silent
+ * rebase onto the live row or the deleted maxver floor, stale_epoch
+ * refetch + one retry, 429 Retry-After pacing bounded to 5 pauses / 30s),
+ * deleteRow (ver-conditioned DELETE with bounded re-delete), pushNotes
+ * (working-set-aware saves with §13 roll-off: a 65th note evicts the
+ * OLDEST by edited_at via a ver-conditioned DELETE) and deleteNote.
+ * Still debug-grade: the package does NOT touch Notesnook's internal
+ * database, and keys stay caller-owned (RAM-only in the debug screen).
  */
 
-import { ClockSyncError, type ClockKeys, type DecryptedRow } from "./crypto.js";
-import { ClockClient, pullRows } from "./client.js";
+import {
+  bytesToHex,
+  ClockSyncError,
+  type ClockKeys,
+  decryptRow,
+  type DecryptedRow,
+  encryptRow,
+  randomBytes
+} from "./crypto.js";
+import {
+  ClockClient,
+  pullRows,
+  type PutRowOutcome,
+  RateLimitError,
+  StaleEpochError
+} from "./client.js";
 
 export const NOTE_NAMESPACE = "note:";
 export const NOTES_WORKING_SET_CAP = 64;
@@ -209,4 +228,370 @@ export async function pullNotes(
     keysEp: keys.ep,
     epochMoved: config.ep !== keys.ep
   };
+}
+
+// ------------------------------------------- §9 write surface (v2)
+
+/** Wall-clock pause for 429 pacing (§5/§16); injectable in tests. */
+export type SleepFn = (ms: number) => Promise<void>;
+
+const defaultSleep: SleepFn = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * §5/§16 pacing budget for a single row write: 429 is backoff, never
+ * failure — but bounded (at most 5 pauses and 30s of total sleep, after
+ * which the write surfaces a `rate` error), like trudido's writer budget.
+ */
+export const WRITE_RATE_MAX_RETRIES = 5;
+export const WRITE_RATE_BUDGET_MS = 30000;
+
+/** Fresh "note:{uuid4}" id (§6 charset; RFC 4122 version 4, random). */
+export function newNoteId(): string {
+  const bytes = randomBytes(16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+  const hex = bytesToHex(bytes);
+  return (
+    NOTE_NAMESPACE +
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-` +
+    `${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+  );
+}
+
+export interface WriteRowOptions {
+  /** Writer's last-seen ver for this id (§9: PUT carries ver = cached+1). */
+  cachedVer?: number;
+  /** Writer's last-seen payload; the base for the first intent pass. */
+  cachedPayload?: NotePayload | null;
+  signal?: AbortSignal;
+  sleep?: SleepFn;
+  /**
+   * On 400 stale_epoch (§9): refetch /config and re-derive (re-unlock).
+   * Returning null means "re-unlock required" (§15 Type B) and surfaces
+   * as a stale_epoch error. Only ONE retry is attempted.
+   */
+  refetchKeys?: () => Promise<ClockKeys | null>;
+  /** Bounded silent-rebase retries (§9); default 3, like lib/sync.js. */
+  maxRebase?: number;
+}
+
+export interface WriteRowResult {
+  id: string;
+  ver: number;
+  ep: number;
+  payload: NotePayload;
+}
+
+/**
+ * §9 PUT for a note row, mirroring lib/sync.js writeRow exactly:
+ *
+ *   - ver = cachedVer + 1, fresh nonce per write (§6);
+ *   - 200 + envelope at our ver   -> stored, done;
+ *   - 200 + live envelope          -> silent rebase: decrypt, ADOPT the
+ *     server row, RE-APPLY the intent (the `intent` function receives
+ *     the adopted payload), retry at adopted ver + 1 (bounded);
+ *   - 200 + {deleted:true, ver}    -> rebase onto the maxver floor:
+ *     retry at maxver + 1 (bounded);
+ *   - 400 stale_epoch              -> refetchKeys() and retry ONCE at the
+ *     same ver under the new epoch (or surface: re-unlock required);
+ *   - 429                          -> Retry-After pause and retry, within
+ *     the bounded 5-pause / 30s budget (§5/§16).
+ */
+export async function writeRow(
+  client: ClockClient,
+  keys: ClockKeys,
+  id: string,
+  intent: (base: NotePayload | null) => NotePayload,
+  options: WriteRowOptions = {}
+): Promise<WriteRowResult> {
+  if (!isNoteId(id))
+    throw new ClockSyncError(
+      "row_invalid",
+      `writeRow: "${id}" is not a note:{uuid4} id`
+    );
+  let currentKeys = keys;
+  let baseVer = options.cachedVer ?? 0;
+  let basePayload = options.cachedPayload ?? null;
+  let rebases = 0;
+  let epochRetries = 0;
+  let rateRetries = 0;
+  let sleptMs = 0;
+  const sleep = options.sleep ?? defaultSleep;
+  const maxRebase = options.maxRebase ?? 3;
+  for (;;) {
+    const ver = baseVer + 1;
+    const payload = validateNotePayload(intent(basePayload));
+    const envelope = await encryptRow(
+      currentKeys.kData,
+      id,
+      ver,
+      currentKeys.ep,
+      payload
+    );
+    let outcome: PutRowOutcome;
+    try {
+      outcome = await client.putRow(id, envelope, options.signal);
+    } catch (error) {
+      if (error instanceof RateLimitError) {
+        // §5/§16: pace and retry, never fail — within the bounded budget.
+        if (
+          rateRetries >= WRITE_RATE_MAX_RETRIES ||
+          sleptMs >= WRITE_RATE_BUDGET_MS
+        )
+          throw new ClockSyncError(
+            "rate",
+            `PUT ${id} still rate-limited (429) after ${rateRetries} ` +
+              `pauses / ${sleptMs}ms — try again later`
+          );
+        const pauseMs = Math.min(
+          Math.max(1, error.retryAfterSec * 1000),
+          WRITE_RATE_BUDGET_MS - sleptMs
+        );
+        rateRetries++;
+        sleptMs += pauseMs;
+        await sleep(pauseMs);
+        continue;
+      }
+      if (error instanceof StaleEpochError) {
+        // §9: ep moved — refetch /config, re-derive, retry ONCE (same ver,
+        // fresh nonce, new ep).
+        if (epochRetries >= 1 || options.refetchKeys === undefined)
+          throw error;
+        epochRetries++;
+        const freshKeys = await options.refetchKeys();
+        if (freshKeys === null || freshKeys === undefined)
+          throw new ClockSyncError(
+            "stale_epoch",
+            `PUT ${id}: epoch moved — re-unlock required (§15 Type B)`
+          );
+        currentKeys = freshKeys;
+        continue;
+      }
+      throw error;
+    }
+    if (outcome.type === "deleted") {
+      // Silent rebase onto the deleted floor: adopt maxver, retry maxver+1.
+      if (rebases++ >= maxRebase)
+        throw new ClockSyncError(
+          "rebase",
+          `PUT ${id}: rebase (deleted floor) did not converge after ` +
+            `${maxRebase} retries`
+        );
+      baseVer = outcome.ver;
+      basePayload = null;
+      continue;
+    }
+    if (outcome.envelope.ver === ver)
+      return { id, ver, ep: currentKeys.ep, payload };
+    // Silent rebase onto the live row: adopt, re-apply intent, ver+1.
+    if (rebases++ >= maxRebase)
+      throw new ClockSyncError(
+        "rebase",
+        `PUT ${id}: rebase (live row) did not converge after ` +
+          `${maxRebase} retries`
+      );
+    let adopted: DecryptedRow<unknown>;
+    try {
+      adopted = await decryptRow<unknown>(currentKeys.kData, outcome.envelope);
+    } catch (error) {
+      throw new ClockSyncError(
+        "rebase",
+        `PUT ${id}: rebase envelope does not decrypt under K_data: ` +
+          `${String(error)}`
+      );
+    }
+    baseVer = outcome.envelope.ver;
+    basePayload = validateNotePayload(adopted.payload);
+    continue;
+  }
+}
+
+export interface DeleteRowOptions {
+  signal?: AbortSignal;
+  /** Bounded re-delete attempts on rebase; default 2, like lib/sync.js. */
+  maxRebase?: number;
+}
+
+export interface DeleteRowResult {
+  id: string;
+  /** maxver floor kept by the server when the row was already absent (§9). */
+  floor?: number;
+}
+
+/**
+ * §9 ver-conditioned DELETE for a note row, mirroring lib/sync.js
+ * deleteRow: 200 {} -> idempotent absent; 200 {deleted:true, ver} ->
+ * absent, floor recorded; 200 with a ver -> rebase: re-delete at the
+ * returned ver (bounded). Non-200 statuses surface as typed errors.
+ */
+export async function deleteRow(
+  client: ClockClient,
+  id: string,
+  ver: number,
+  options: DeleteRowOptions = {}
+): Promise<DeleteRowResult> {
+  if (!isNoteId(id))
+    throw new ClockSyncError(
+      "row_invalid",
+      `deleteRow: "${id}" is not a note:{uuid4} id`
+    );
+  let currentVer = ver;
+  const maxRebase = options.maxRebase ?? 2;
+  for (let attempt = 0; attempt <= maxRebase; attempt++) {
+    const outcome = await client.deleteRow(id, currentVer, options.signal);
+    if (outcome.type === "absent") return { id };
+    if (outcome.type === "deleted") return { id, floor: outcome.ver };
+    currentVer = outcome.ver; // writer's new last-seen ver; re-delete
+  }
+  throw new ClockSyncError(
+    "rebase",
+    `DELETE ${id}: rebase did not converge after ${maxRebase + 1} attempts`
+  );
+}
+
+/** Note-model alias for deleteRow (§9 ver-conditioned DELETE). */
+export async function deleteNote(
+  client: ClockClient,
+  id: string,
+  ver: number,
+  options: DeleteRowOptions = {}
+): Promise<DeleteRowResult> {
+  return deleteRow(client, id, ver, options);
+}
+
+// ------------------------------------------- §13 roll-off + pushNotes
+
+/** A note to push (save). Omit `id` to create a fresh note:{uuid4} row. */
+export interface PushNoteInput {
+  id?: string;
+  title: string;
+  text: string;
+  pinned?: boolean;
+  /** u32 Unix seconds; defaults to "now" (a save bumps edited_at). */
+  editedAt?: number;
+}
+
+export interface PushNotesOptions {
+  /**
+   * The caller's working set (e.g. the last pullNotes result). Drives the
+   * §13 roll-off: pushing a NEW note over the 64-row cap evicts the
+   * OLDEST note by edited_at via a ver-conditioned DELETE. Updates to
+   * existing notes never evict.
+   */
+  currentNotes?: readonly NoteRow[];
+  signal?: AbortSignal;
+  sleep?: SleepFn;
+  refetchKeys?: () => Promise<ClockKeys | null>;
+  /** Clock seam (tests); default: Date.now() in Unix seconds. */
+  now?: () => number;
+}
+
+export interface PushedNote {
+  id: string;
+  ver: number;
+  ep: number;
+  title: string;
+  text: string;
+  editedAt: number;
+  pinned: boolean;
+}
+
+export interface EvictedNote {
+  id: string;
+  /** Server-kept maxver floor when the row was already absent (§9). */
+  floor?: number;
+}
+
+export interface PushNotesResult {
+  pushed: PushedNote[];
+  /** Oldest-by-edited_at rows rolled off with a ver-conditioned DELETE. */
+  evicted: EvictedNote[];
+}
+
+/** Oldest working-set row by edited_at, never one just pushed by us. */
+function oldestEvictable(
+  workingSet: ReadonlyMap<string, NoteRow>,
+  protectedIds: ReadonlySet<string>
+): NoteRow | undefined {
+  let oldest: NoteRow | undefined;
+  for (const note of workingSet.values()) {
+    if (protectedIds.has(note.id)) continue;
+    if (
+      oldest === undefined ||
+      note.editedAt < oldest.editedAt ||
+      (note.editedAt === oldest.editedAt && note.id < oldest.id)
+    )
+      oldest = note;
+  }
+  return oldest;
+}
+
+/**
+ * Saves notes (§9 write path) keeping the 64-note working set: each note
+ * is PUT with ver = cached+1 and edited_at = now (§13 roll-off evicts the
+ * oldest by edited_at via a ver-conditioned DELETE when a NEW note pushes
+ * the set over the cap; notes pushed in this same call are never evicted).
+ */
+export async function pushNotes(
+  client: ClockClient,
+  keys: ClockKeys,
+  notes: readonly PushNoteInput[],
+  options: PushNotesOptions = {}
+): Promise<PushNotesResult> {
+  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
+  const workingSet = new Map<string, NoteRow>();
+  for (const note of options.currentNotes ?? []) workingSet.set(note.id, note);
+  const pushed: PushedNote[] = [];
+  const evicted: EvictedNote[] = [];
+  for (const input of notes) {
+    if (input.id !== undefined && !isNoteId(input.id))
+      throw new ClockSyncError(
+        "row_invalid",
+        `pushNotes: "${input.id}" is not a note:{uuid4} id`
+      );
+    const id = input.id ?? newNoteId();
+    const editedAt = input.editedAt ?? now();
+    const payload: NotePayload = {
+      title: input.title,
+      text: input.text,
+      edited_at: editedAt,
+      pinned: input.pinned ?? false
+    };
+    const cached = workingSet.get(id);
+    const written = await writeRow(client, keys, id, () => payload, {
+      cachedVer: cached?.ver,
+      signal: options.signal,
+      sleep: options.sleep,
+      refetchKeys: options.refetchKeys
+    });
+    const saved: PushedNote = {
+      id,
+      ver: written.ver,
+      ep: written.ep,
+      title: payload.title,
+      text: payload.text,
+      editedAt,
+      pinned: payload.pinned
+    };
+    workingSet.set(id, { ...saved, editedAt });
+    pushed.push(saved);
+    while (workingSet.size > NOTES_WORKING_SET_CAP) {
+      const victim = oldestEvictable(
+        workingSet,
+        new Set(pushed.map((note) => note.id))
+      );
+      if (victim === undefined) break; // only rows from this push remain
+      const removed = await deleteRow(client, victim.id, victim.ver, {
+        signal: options.signal
+      });
+      workingSet.delete(victim.id);
+      evicted.push(
+        removed.floor === undefined
+          ? { id: victim.id }
+          : { id: victim.id, floor: removed.floor }
+      );
+    }
+  }
+  return { pushed, evicted };
 }

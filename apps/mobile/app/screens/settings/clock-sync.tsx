@@ -18,26 +18,32 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 /**
- * Clock sync debug screen (clock protocol v5.1, read-only v1).
+ * Clock sync debug screen (clock protocol v5.1, v2 write path).
  *
- * Debug-grade UI: paste an invite, unlock phone-class keys and pull the
- * note: working set from a clock server. Keys live in React state (RAM)
+ * Debug-grade UI: paste an invite, unlock phone-class keys, pull the
+ * note: working set, then EDIT notes (title + body), save them via
+ * pushNotes (§9 PUT with silent rebase / stale_epoch / 429 pacing) and
+ * delete them via deleteNote (§9 ver-conditioned DELETE). Saving a 65th
+ * note rolls off the oldest row (§13). Keys live in React state (RAM)
  * only — the invite, password and derived keys are never written to
- * SettingsService, the database or the filesystem.
+ * SettingsService, the database or the filesystem. On stale_epoch the
+ * write path re-unlocks from the RAM-held invite once (§15 Type B).
  */
 
 import {
   ClockClient,
   type ClockKeys,
   ClockSyncError,
+  deleteNote,
   type NoteRow,
   parseInvite,
   pullNotes,
+  pushNotes,
   unlockInvite
 } from "@notesnook/clock-sync";
 import { useThemeColors } from "@notesnook/theme";
 import React, { useState } from "react";
-import { ScrollView, View } from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
 import { Button } from "../../components/ui/button";
 import Input from "../../components/ui/input";
 import { Notice } from "../../components/ui/notice";
@@ -48,6 +54,13 @@ type SyncStatus = {
   ep: number;
   lastSync: string;
   noteCount: number;
+};
+
+/** Editor state: `id` undefined means a brand-new note. */
+type EditState = {
+  id?: string;
+  title: string;
+  text: string;
 };
 
 function errorText(error: unknown): string {
@@ -67,6 +80,32 @@ export function ClockSyncDebug() {
   const [error, setError] = useState<string>();
   const [unlocking, setUnlocking] = useState(false);
   const [pulling, setPulling] = useState(false);
+  const [editing, setEditing] = useState<EditState>();
+  const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string>();
+  const [writeStatus, setWriteStatus] = useState<string>();
+
+  const makeClient = (): ClockClient =>
+    new ClockClient({
+      baseUrl: (serverUrl || "").trim().replace(/\/+$/, ""),
+      authUiHex: keys?.authUiHex ?? ""
+    });
+
+  /**
+   * §9 stale_epoch hook: re-unlock from the RAM-held invite and upgrade
+   * the screen's keys (still RAM-only). A stale invite re-surfaces the
+   * error — the user needs a fresh invite (§8.6/§15 Type B).
+   */
+  const refetchKeys = async (): Promise<ClockKeys | null> => {
+    if (!inviteText || !keys) return null;
+    const invite = parseInvite(inviteText.trim());
+    const fresh = await unlockInvite(
+      invite,
+      password && password.length > 0 ? password : undefined
+    );
+    setKeys(fresh);
+    return fresh;
+  };
 
   const onUnlock = async () => {
     setError(undefined);
@@ -80,6 +119,8 @@ export function ClockSyncDebug() {
       setKeys(unlockedKeys);
       setStatus(undefined);
       setNotes([]);
+      setEditing(undefined);
+      setWriteStatus(undefined);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -92,11 +133,7 @@ export function ClockSyncDebug() {
     setError(undefined);
     setPulling(true);
     try {
-      const client = new ClockClient({
-        baseUrl: (serverUrl || "").trim().replace(/\/+$/, ""),
-        authUiHex: keys.authUiHex
-      });
-      const result = await pullNotes(client, keys);
+      const result = await pullNotes(makeClient(), keys);
       setNotes(result.notes);
       setStatus({
         ep: result.configEp,
@@ -113,6 +150,82 @@ export function ClockSyncDebug() {
       setError(errorText(e));
     } finally {
       setPulling(false);
+    }
+  };
+
+  const onSaveNote = async () => {
+    if (!keys || !editing) return;
+    setError(undefined);
+    setSaving(true);
+    try {
+      // Save = pushNotes with edited_at = now; a 65th note rolls off the
+      // oldest row by edited_at via a ver-conditioned DELETE (§13).
+      const result = await pushNotes(makeClient(), keys, [
+        {
+          id: editing.id,
+          title: editing.title,
+          text: editing.text
+        }
+      ], {
+        currentNotes: notes,
+        refetchKeys: inviteText ? refetchKeys : undefined
+      });
+      const saved = result.pushed[0];
+      const evictedIds = new Set(result.evicted.map((note) => note.id));
+      const nextNotes = notes
+        .filter((note) => !evictedIds.has(note.id) && note.id !== saved.id)
+        .concat([
+          {
+            id: saved.id,
+            ver: saved.ver,
+            ep: saved.ep,
+            title: saved.title,
+            text: saved.text,
+            editedAt: saved.editedAt,
+            pinned: saved.pinned
+          }
+        ])
+        .sort((a, b) => b.editedAt - a.editedAt);
+      setNotes(nextNotes);
+      setStatus((previous) =>
+        previous
+          ? { ...previous, noteCount: nextNotes.length }
+          : previous
+      );
+      setWriteStatus(
+        `PUT ${saved.id} ok (v${saved.ver})` +
+          (result.evicted.length > 0
+            ? `; evicted ${result.evicted
+                .map((note) => note.id)
+                .join(", ")} (§13 roll-off)`
+            : "")
+      );
+      setEditing(undefined);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const onDeleteNote = async (note: NoteRow) => {
+    if (!keys) return;
+    setError(undefined);
+    setDeletingId(note.id);
+    try {
+      const result = await deleteNote(makeClient(), note.id, note.ver);
+      setNotes((current) => current.filter((item) => item.id !== note.id));
+      setWriteStatus(
+        `DELETE ${note.id} ok` +
+          (result.floor !== undefined
+            ? ` (already absent, maxver floor v${result.floor})`
+            : "")
+      );
+      if (editing?.id === note.id) setEditing(undefined);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setDeletingId(undefined);
     }
   };
 
@@ -189,16 +302,79 @@ export function ClockSyncDebug() {
         onPress={onPull}
       />
 
+      {writeStatus ? (
+        <Paragraph size={12} color={colors.primary.icon}>
+          {writeStatus}
+        </Paragraph>
+      ) : null}
+
+      {editing ? (
+        <View style={{ gap: DefaultAppStyles.GAP_VERTICAL }}>
+          <Input
+            placeholder={editing.id ? "Title (edit)" : "Title (new note)"}
+            value={editing.title}
+            onChangeText={(title) => setEditing({ ...editing, title })}
+          />
+          <Input
+            placeholder="Body"
+            multiline
+            value={editing.text}
+            onChangeText={(text) => setEditing({ ...editing, text })}
+          />
+          <Button
+            title={`Save${editing.id ? "" : " (new note)"}`}
+            type="secondary"
+            width="100%"
+            loading={saving}
+            onPress={onSaveNote}
+          />
+          <Button
+            title="Cancel"
+            type="secondary"
+            width="100%"
+            disabled={saving}
+            onPress={() => setEditing(undefined)}
+          />
+        </View>
+      ) : (
+        <Button
+          title="New note"
+          type="secondary"
+          width="100%"
+          disabled={!keys}
+          onPress={() => setEditing({ title: "", text: "" })}
+        />
+      )}
+
       <View style={{ gap: DefaultAppStyles.GAP_VERTICAL }}>
         {notes.map((note) => (
-          <View key={note.id}>
-            <Paragraph size={13}>
-              {note.pinned ? "[pinned] " : ""}
-              {note.title || note.id}
-            </Paragraph>
-            <Paragraph size={11} color={colors.primary.icon}>
-              {`edited ${new Date(note.editedAt * 1000).toLocaleString()} · v${note.ver}`}
-            </Paragraph>
+          <View key={note.id} style={{ gap: 4 }}>
+            <Pressable
+              disabled={!keys}
+              onPress={() =>
+                setEditing({
+                  id: note.id,
+                  title: note.title,
+                  text: note.text
+                })
+              }
+            >
+              <Paragraph size={13}>
+                {note.pinned ? "[pinned] " : ""}
+                {note.title || note.id}
+              </Paragraph>
+              <Paragraph size={11} color={colors.primary.icon}>
+                {`edited ${new Date(note.editedAt * 1000).toLocaleString()} · v${note.ver} · tap to edit`}
+              </Paragraph>
+            </Pressable>
+            <Button
+              title="Delete"
+              type="secondary"
+              width="100%"
+              disabled={!keys}
+              loading={deletingId === note.id}
+              onPress={() => onDeleteNote(note)}
+            />
           </View>
         ))}
       </View>
